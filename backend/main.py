@@ -1,8 +1,10 @@
 import hashlib, hmac, os, secrets, time
+from datetime import datetime, timedelta, timezone
 
 import psycopg
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from psycopg.rows import dict_row
 from pydantic import BaseModel
 
@@ -11,7 +13,11 @@ DB = os.environ["DATABASE_URL"]
 SECRET = os.environ["SECRET_KEY"].encode()
 DOMAIN = os.getenv("EMAIL_DOMAIN", "college.edu")
 
+MAX_ACTIVE = 3
+
 app = FastAPI(title="SlotSure")
+app.add_middleware(CORSMiddleware, allow_methods=["*"], allow_headers=["*"],
+                   allow_origins=[os.getenv("FRONTEND_URL", "http://localhost:5173")])
 
 
 def db():
@@ -86,3 +92,84 @@ def login(c: Credentials, conn=Conn):
 @app.get("/me")
 def me(user=Depends(current_user)):
     return user
+
+
+def release_no_shows(conn):
+    """Free slots not checked in within 10 minutes of the start (or of booking, if later)."""
+    conn.execute("""UPDATE bookings SET status='no_show' WHERE status='booked'
+        AND now() > greatest(lower(during), created_at) + interval '10 minutes'""")
+
+
+@app.get("/resources")
+def resources(conn=Conn):
+    return conn.execute("SELECT id, name FROM resources ORDER BY id").fetchall()
+
+
+@app.get("/resources/{rid}/bookings")
+def taken_slots(rid: int, conn=Conn):
+    release_no_shows(conn)
+    return conn.execute("""SELECT lower(during) AS start, status FROM bookings
+        WHERE resource_id=%s AND status IN ('booked','checked_in')
+        AND upper(during) > now() ORDER BY 1""", [rid]).fetchall()
+
+
+class NewBooking(BaseModel):
+    resource_id: int
+    start: datetime
+
+
+@app.post("/bookings", status_code=201)
+def book(b: NewBooking, user=Depends(current_user), conn=Conn):
+    now = datetime.now(timezone.utc)
+    if b.start.tzinfo is None or b.start.minute or b.start.second or b.start.microsecond:
+        raise HTTPException(400, "Start must be on the hour, with a timezone")
+    end = b.start + timedelta(hours=1)
+    if end <= now or b.start > now + timedelta(days=7):
+        raise HTTPException(400, "Pick a slot within the next 7 days")
+    release_no_shows(conn)
+    # lock per user so parallel requests cannot beat the booking limit
+    conn.execute("SELECT pg_advisory_xact_lock(%s)", [user["id"]])
+    active = conn.execute("""SELECT count(*) AS n FROM bookings WHERE user_id=%s
+        AND status IN ('booked','checked_in') AND upper(during) > now()""",
+        [user["id"]]).fetchone()["n"]
+    if active >= MAX_ACTIVE:
+        raise HTTPException(429, f"Limit is {MAX_ACTIVE} active bookings")
+    try:
+        return conn.execute("""INSERT INTO bookings(user_id, resource_id, during)
+            VALUES (%s, %s, tstzrange(%s, %s)) RETURNING id""",
+            [user["id"], b.resource_id, b.start, end]).fetchone()
+    except (psycopg.errors.ExclusionViolation, psycopg.errors.DeadlockDetected):
+        raise HTTPException(409, "Someone just booked this slot")
+    except psycopg.errors.ForeignKeyViolation:
+        raise HTTPException(404, "No such resource")
+
+
+@app.post("/bookings/{bid}/checkin")
+def checkin(bid: int, qr_code: str, user=Depends(current_user), conn=Conn):
+    release_no_shows(conn)
+    row = conn.execute("""UPDATE bookings b SET status='checked_in' FROM resources r
+        WHERE b.id=%s AND b.user_id=%s AND r.id=b.resource_id AND r.qr_code=%s
+        AND b.status='booked' AND now() >= lower(b.during) - interval '5 minutes'
+        AND now() < upper(b.during) RETURNING b.id""",
+        [bid, user["id"], qr_code]).fetchone()
+    if not row:
+        raise HTTPException(409, "Check-in not allowed: wrong QR, too early or released")
+    return row
+
+
+@app.delete("/bookings/{bid}")
+def cancel(bid: int, user=Depends(current_user), conn=Conn):
+    release_no_shows(conn)
+    row = conn.execute("""UPDATE bookings SET status='cancelled' WHERE id=%s
+        AND status='booked' AND (user_id=%s OR %s) RETURNING id""",
+        [bid, user["id"], user["is_admin"]]).fetchone()
+    if not row:
+        raise HTTPException(404, "No cancellable booking found")
+    return row
+
+
+@app.get("/me/bookings")
+def my_bookings(user=Depends(current_user), conn=Conn):
+    release_no_shows(conn)
+    return conn.execute("""SELECT id, resource_id, lower(during) AS start, status
+        FROM bookings WHERE user_id=%s ORDER BY start DESC""", [user["id"]]).fetchall()
