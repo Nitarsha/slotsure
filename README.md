@@ -11,6 +11,24 @@ Instead of depending on WhatsApp groups, spreadsheets, or manual coordination, S
 **Demo Video:** https://drive.google.com/file/d/1Uc6VN1YWuRccWF3YsWJIBHlrby5XNSIc/view?usp=drivesdk
 
 ---
+**Demo Access Credentials**
+Judges can use the following demo accounts to explore the deployed SlotSure application.
+
+Student Account
+Email: 24104113@drngpit.ac.in
+Password: poo@1234
+Access: Student dashboard, venue exploration, bookings, credits, profile and other student features.
+
+Admin Account
+Email: 24104104@drngpit.ac.in
+Password: nisha@1812
+Access: Admin dashboard, booking management, venue management, maintenance slot blocking, issue reports and analytics.
+
+Evaluation Instructions
+Open the live application.
+Log in using either the Student or Admin demo account.
+Explore the features available under the respective role.
+Log out before switching to the other account.
 
 ## 1. Problem Statement
 
