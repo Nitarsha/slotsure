@@ -1,475 +1,137 @@
 import { useCallback, useEffect, useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
+import { Bell, Compass, Ticket, Wallet, User, LayoutDashboard, LogOut } from "lucide-react";
 import "./index.css";
+import { Explore, Venue, Bookings, Credits, Profile } from "./pages";
+import Admin from "./Admin";
+import { fmt } from "./util";
 
 const API = import.meta.env.VITE_API_URL || "http://localhost:8000";
-const HOURS = Array.from({ length: 16 }, (_, i) => i + 6); // 6AM – 10PM
-const QR = new URLSearchParams(window.location.search).get("qr");
-
-const pad = (n) => String(n).padStart(2, "0");
-
-function toISO(d) {
-  const off = -d.getTimezoneOffset();
-  const a = Math.abs(off);
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:00:00${off < 0 ? "-" : "+"}${pad(Math.floor(a / 60))}:${pad(a % 60)}`;
-}
-
-const icon = (name = "") =>
-  name.toLowerCase().includes("court") ? "🏸" :
-  name.toLowerCase().includes("room") ? "🏛️" : "📍";
-
-const PARTS = [
-  ["Morning", 6, 12],
-  ["Afternoon", 12, 17],
-  ["Evening", 17, 22],
-];
-
-const fmt = (d, o) => d.toLocaleString("en-IN", o);
 
 export default function App() {
   const [token, setToken] = useState(localStorage.getItem("token"));
+  const [theme, setTheme] = useState(localStorage.getItem("theme") || "system");
+  const [tab, setTab] = useState("explore");
+  const [venue, setVenue] = useState(null);
+  const [data, setData] = useState({ venues: [], mine: [], alerts: [], notices: [], wallet: { balance: 0, history: [] } });
   const [toast, setToast] = useState(null);
-  const [resources, setResources] = useState([]);
-  const [rid, setRid] = useState(null);
-  const [day, setDay] = useState(0);
-  const [taken, setTaken] = useState([]);
-  const [mine, setMine] = useState([]);
-  const [busy, setBusy] = useState(false);
-  const [userEmail, setUserEmail] = useState("");
-  const [aiMessage, setAiMessage] = useState("");
-  const [aiSuggestion, setAiSuggestion] = useState(null);
-  const [aiLoading, setAiLoading] = useState(false);
+  const [bell, setBell] = useState(false);
 
-  const say = (text, bad = false) => {
-    setToast({ text, bad });
-    setTimeout(() => setToast(null), 3500);
-  };
+  useEffect(() => { localStorage.setItem("theme", theme); document.documentElement.dataset.theme = theme; }, [theme]);
+  const say = useCallback((text, bad = false) => setToast({ text, bad }), []);
+  useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(null), 3500); return () => clearTimeout(t); }, [toast]);
+  const logout = () => { localStorage.removeItem("token"); setToken(null); setVenue(null); setTab("explore"); setData((d) => ({ ...d, user: null })); };
 
-  const logout = () => {
-    localStorage.removeItem("token");
-    setToken(null);
-  };
-
-  const api = useCallback(
-    async (path, method = "GET", body) => {
-      const res = await fetch(API + path, {
-        method,
-        headers: {
-          "Content-Type": "application/json",
-          ...(token && { Authorization: `Bearer ${token}` }),
-        },
-        body: body && JSON.stringify(body),
-      }).catch(() => {
-        throw new Error("Cannot reach the server");
-      });
-
-      const data = await res.json().catch(() => ({}));
-      if (res.status === 401 && token) logout();
-      if (!res.ok)
-        throw new Error(
-          typeof data.detail === "string" ? data.detail : "Something went wrong"
-        );
-      return data;
-    },
-    [token]
-  );
+  const api = useCallback(async (path, method = "GET", body) => {
+    const res = await fetch(API + path, {
+      method, body: body && JSON.stringify(body),
+      headers: { "Content-Type": "application/json", ...(token && { Authorization: `Bearer ${token}` }) },
+    }).catch(() => { throw new Error("Cannot reach the server. Please try again."); });
+    const json = await res.json().catch(() => ({}));
+    if (res.status === 401 && token) logout();
+    if (!res.ok) throw new Error(typeof json.detail === "string" ? json.detail : "Something went wrong");
+    return json;
+  }, [token]);
 
   const load = useCallback(async () => {
     if (!token) return;
     try {
-      const list = await api("/resources");
-      setResources(list);
-      const id = rid ?? list[0]?.id;
-      if (rid === null) {
-        setRid(id);
-        return;
-      }
-      setTaken(await api(`/resources/${id}/bookings`));
-      setMine(await api("/me/bookings"));
-    } catch (e) {
-      say(e.message, true);
-    }
-  }, [api, rid, token]);
+      const [user, venues, mine, alerts, wallet, notices] = await Promise.all(
+        ["/me", "/catalog", "/me/bookings", "/alerts", "/wallet", "/notices"].map((p) => api(p)));
+      setData({ user, venues, mine, alerts, wallet, notices });
+    } catch (e) { say(e.message, true); }
+  }, [api, token, say]);
+  useEffect(() => { load(); const t = setInterval(load, 20000); return () => clearInterval(t); }, [load]);
 
-  useEffect(() => {
-    load();
-    const t = setInterval(load, 15000);
-    return () => clearInterval(t);
-  }, [load]);
-
-  const act = async (fn, okMsg) => {
-    setBusy(true);
-    try {
-      await fn();
-      say(okMsg);
-    } catch (e) {
-      say(e.message, true);
-    }
-    await load();
-    setBusy(false);
+  const act = async (fn, ok) => {
+    try { await fn(); say(ok); await load(); return true; } catch (e) { say(e.message, true); await load(); return false; }
   };
 
-  async function auth(e) {
-    e.preventDefault();
-    const form = new FormData(e.target);
-    const path = e.nativeEvent.submitter.value;
-    const email = form.get("email");
-    try {
-      const data = await api(path, "POST", {
-        email,
-        password: form.get("password"),
-      });
-      localStorage.setItem("token", data.token);
-      setToken(data.token);
-      setUserEmail(email);
-    } catch (err) {
-      say(err.message, true);
-    }
-  }
-  // ---------- AI TYPE-TO-BOOK ----------
-async function askAI() {
-  if (!aiMessage.trim()) {
-    say("Please describe your booking");
-    return;
-  }
+  const note = <AnimatePresence>{toast && (
+    <motion.div role="status" initial={{ y: 40, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: 40, opacity: 0 }}
+      className={`fixed inset-x-4 bottom-24 z-50 mx-auto max-w-md rounded-2xl px-5 py-4 text-center font-semibold shadow-2xl lg:bottom-8 ${toast.bad ? "bg-red-600 text-white" : "bg-ink text-lime"}`}>{toast.text}</motion.div>)}</AnimatePresence>;
 
-  setAiLoading(true);
-  setAiSuggestion(null);
+  if (!token) return <><Login api={api} say={say} onToken={(t) => { localStorage.setItem("token", t); setToken(t); }} />{note}</>;
+  if (!data.user) return <div className="grid min-h-screen place-items-center"><div className="size-12 animate-spin rounded-full border-4 border-leaf border-t-transparent" />{note}</div>;
 
-  try {
-    const result = await api("/ai/parse-booking", "POST", {
-      message: aiMessage,
-    });
-
-    if (result.needs_clarification) {
-      say(result.message || "Please provide more details", true);
-      return;
-    }
-
-    setAiSuggestion(result);
-  } catch (e) {
-    say(e.message, true);
-  } finally {
-    setAiLoading(false);
-  }
-}
-
-// Confirm AI-suggested booking
-async function confirmAIBooking() {
-  if (!aiSuggestion) return;
-
-  await act(
-    () =>
-      api("/bookings", "POST", {
-        resource_id: aiSuggestion.resource_id,
-        start: aiSuggestion.start,
-      }),
-    "AI booking confirmed!"
-  );
-
-  setAiSuggestion(null);
-  setAiMessage("");
-}
-  // ---------- LOGIN ----------
-  if (!token) {
-    return (
-      <div className="phone">
-        <div className="screen">
-          <div className="header purple">
-            <div className="logo">
-              <span className="globe">🏸</span>
-              <span>SLOTSURE</span>
-            </div>
-            <div className="header-icons">
-              <span>👤</span>
-              <span>☰</span>
-            </div>
-            <h2 className="welcome">Welcome</h2>
-            <p className="sub">Book courts & rooms easily</p>
-          </div>
-
-          <div className="content">
-            {/* AI TYPE-TO-BOOK */}
-{/* AI SEARCH BAR */}
-<div className="ai-search">
-  <span className="ai-icon">✨</span>
-
-  <input
-    type="text"
-    value={aiMessage}
-    onChange={(e) => setAiMessage(e.target.value)}
-    onKeyDown={(e) => {
-      if (e.key === "Enter") askAI();
-    }}
-    placeholder="Ask SlotSure... e.g. Book badminton tomorrow at 6 PM"
-  />
-
-  <button
-    className="ai-search-btn"
-    onClick={askAI}
-    disabled={aiLoading || busy}
-  >
-    {aiLoading ? "..." : "➜"}
-  </button>
-</div>
-
-{aiSuggestion && (
-  <div className="ai-suggestion">
-    <h4>✨ Booking Suggestion</h4>
-    <p>{aiSuggestion.resource_name}</p>
-    <p>{new Date(aiSuggestion.start).toLocaleString()}</p>
-    <p>{aiSuggestion.message}</p>
-
-    <button
-      className="primary"
-      onClick={confirmAIBooking}
-      disabled={busy}
-    >
-      Confirm Booking
-    </button>
-
-    <button
-      className="secondary"
-      onClick={() => setAiSuggestion(null)}
-    >
-      Edit Request
-    </button>
-  </div>
-)}
-</div>
-            <form onSubmit={auth} className="auth-form">
-              <input
-                name="email"
-                type="email"
-                placeholder="you@college.edu"
-                required
-              />
-              <input
-                name="password"
-                type="password"
-                minLength="8"
-                placeholder="Password (8+ characters)"
-                required
-              />
-              <button type="submit" value="/login" className="primary">
-                Log in
-              </button>
-              <button type="submit" value="/register" className="secondary">
-                Create account
-              </button>
-            </form>
-          </div>
-
-          {toast && (
-            <div className={`toast ${toast.bad ? "bad" : ""}`}>{toast.text}</div>
-          )}
-          </div> 
-   );
-  }
-
-  // ---------- MAIN APP ----------
-  const date = new Date();
-  date.setDate(date.getDate() + day);
-
-  const busyAt = new Set(taken.map((t) => new Date(t.start).getTime()));
-
-  const upcoming = mine
-    .filter(
-      (b) =>
-        ["booked", "checked_in"].includes(b.status) &&
-        new Date(b.start).getTime() + 3600000 > Date.now()
-    )
-    .sort((a, b) => new Date(a.start) - new Date(b.start));
-
-  const openCount = HOURS.filter((h) => {
-    const s = new Date(date);
-    s.setHours(h, 0, 0, 0);
-    return s.getTime() + 3600000 > Date.now() && !busyAt.has(s.getTime());
-  }).length;
+  const nav = [["explore", "Explore", Compass], ["bookings", "Bookings", Ticket], ["wallet", "Credits", Wallet], ["profile", "Profile", User],
+    ...(data.user.is_admin ? [["admin", "Admin", LayoutDashboard]] : [])];
+  const go = (t) => { setTab(t); setVenue(null); window.scrollTo(0, 0); };
+  const freed = data.alerts.filter((a) => a.free);
+  const name = (id) => data.venues.find((v) => v.id === id)?.name;
+  const ctx = { ...data, api, say, act, theme, setTheme, logout, go, open: (v, preset) => { setVenue({ ...v, preset }); window.scrollTo(0, 0); } };
+  const Page = { explore: Explore, bookings: Bookings, wallet: Credits, profile: Profile }[tab];
 
   return (
-    <div className="phone">
-      <div className="screen">
-        {/* HEADER */}
-        <div className="header purple">
-          <div className="logo">
-            <span className="globe">🏸</span>
-            <span>SLOTSURE</span>
-          </div>
-          <div className="header-icons">
-            <span onClick={logout} style={{ cursor: "pointer" }}>👤</span>
-            <span>☰</span>
-          </div>
+    <div className="min-h-screen lg:pl-64">
+      <aside className="fixed inset-y-0 left-0 hidden w-64 flex-col border-r border-line bg-card p-5 lg:flex">
+        <b className="mb-8 text-2xl font-extrabold">Slot<span className="text-leaf">Sure</span></b>
+        {nav.map(([id, label, Icon]) => (
+          <button key={id} onClick={() => go(id)} className={`relative mb-1 flex items-center gap-3 rounded-xl px-4 py-3 font-semibold ${tab === id ? "text-ink" : "text-muted hover:text-fg"}`}>
+            {tab === id && <motion.i layoutId="side" className="absolute inset-0 rounded-xl bg-lime" />}
+            <Icon className="relative size-5" /><span className="relative">{label}</span>
+          </button>))}
+        <button onClick={logout} className="ghost mt-auto"><LogOut className="size-4" />Log out</button>
+      </aside>
 
-          <h2 className="welcome">
-            {userEmail ? userEmail.split("@")[0] : "Student"}
-          </h2>
-          <p className="sub">
-            {openCount} free slots · {upcoming.length}/3 bookings
-          </p>
+      <header className="sticky top-0 z-20 flex items-center justify-between border-b border-line bg-bg/80 px-4 py-3 backdrop-blur lg:px-10">
+        <b className="text-lg font-extrabold lg:invisible">Slot<span className="text-leaf">Sure</span></b>
+        <div className="flex items-center gap-2">
+          <button className="ghost" onClick={() => go("wallet")}><Wallet className="size-4 text-leaf" />{data.wallet.balance}</button>
+          <button className="ghost relative" aria-label="Notifications" onClick={() => setBell(!bell)}>
+            <Bell className="size-5" />{freed.length + data.notices.length > 0 && <i className="absolute right-2 top-2 size-2.5 rounded-full bg-red-500" />}</button>
         </div>
+        {bell && (
+          <div className="panel absolute right-4 top-16 w-80 max-w-[90vw] space-y-3 text-sm">
+            {freed.map((a) => <p key={a.id}><b>Slot free:</b> {name(a.resource_id)}, {fmt(a.start)}</p>)}
+            {data.notices.map((n) => <p key={n.id}><b>Notice:</b> {n.message}</p>)}
+            {!freed.length && !data.notices.length && <p className="text-muted">You are all caught up.</p>}
+          </div>)}
+      </header>
 
-        {/* CONTENT */}
-        <div className="content">
-          {/* Resource tabs */}
-          <div className="section-title">Choose space</div>
-          <div className="pill-row">
-            {resources.map((r) => (
-              <button
-                key={r.id}
-                className={`pill ${r.id === rid ? "active" : ""}`}
-                onClick={() => {
-                  setTaken([]);
-                  setRid(r.id);
-                }}
-              >
-                {icon(r.name)} {r.name}
-              </button>
-            ))}
-          </div>
+      <main className="mx-auto max-w-6xl px-4 pb-28 pt-6 lg:px-10 lg:pb-12">
+        <motion.div key={venue ? `v${venue.id}` : tab} initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.25 }}>
+          {venue ? <Venue {...ctx} venue={venue} back={() => setVenue(null)} />
+            : tab === "admin" && data.user.is_admin ? <Admin api={api} say={say} /> : <Page {...ctx} />}
+        </motion.div>
+      </main>
 
-          {/* Day tabs */}
-          <div className="section-title">Select day</div>
-          <div className="pill-row">
-            {[0, 1, 2, 3, 4, 5, 6].map((i) => {
-              const d = new Date();
-              d.setDate(d.getDate() + i);
-              return (
-                <button
-                  key={i}
-                  className={`pill ${i === day ? "active" : ""}`}
-                  onClick={() => setDay(i)}
-                >
-                  {fmt(d, { weekday: "short", day: "numeric" })}
-                </button>
-              );
-            })}
-          </div>
+      <nav className="fixed inset-x-3 bottom-3 z-30 flex rounded-2xl border border-line bg-card/95 p-1.5 shadow-2xl backdrop-blur lg:hidden">
+        {nav.map(([id, label, Icon]) => (
+          <button key={id} onClick={() => go(id)} className={`flex flex-1 flex-col items-center rounded-xl py-2 text-xs font-semibold ${tab === id ? "bg-lime text-ink" : "text-muted"}`}>
+            <Icon className="size-5" />{label}</button>))}
+      </nav>
+      {note}
+    </div>
+  );
+}
 
-          {/* Legend */}
-          <div className="legend">
-            <span><i className="dot free"></i> Free</span>
-            <span><i className="dot taken"></i> Taken</span>
-          </div>
-
-          {/* Time slots */}
-          {PARTS.map(([label, from, to]) => (
-            <div key={label} className="time-block">
-              <div className="section-title">{label}</div>
-              <div className="slot-grid">
-                {HOURS.filter((h) => h >= from && h < to).map((h) => {
-                  const start = new Date(date);
-                  start.setHours(h, 0, 0, 0);
-                  const isTaken = busyAt.has(start.getTime());
-                  const past = start.getTime() + 3600000 <= Date.now();
-                  const disabled = busy || isTaken || past;
-
-                  return (
-                    <button
-                      key={h}
-                      className={`slot ${isTaken || past ? "taken" : "free"}`}
-                      disabled={disabled}
-                      onClick={() =>
-                        act(
-                          () =>
-                            api("/bookings", "POST", {
-                              resource_id: rid,
-                              start: toISO(start),
-                            }),
-                          "Slot booked!"
-                        )
-                      }
-                    >
-                      <strong>{fmt(start, { hour: "numeric" })}</strong>
-                      <small>{isTaken ? "Taken" : past ? "Over" : "Free"}</small>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          ))}
-
-          {/* My Bookings */}
-          <div className="section-title" style={{ marginTop: 28 }}>
-            My Bookings
-          </div>
-
-          {upcoming.length === 0 && (
-            <div className="empty-card">
-              No upcoming bookings.<br />Tap a free slot above.
-            </div>
-          )}
-
-          {upcoming.map((b) => {
-            const resName =
-              resources.find((r) => r.id === b.resource_id)?.name || "Unknown";
-            return (
-              <div key={b.id} className="booking-card">
-                <div className="booking-top">
-                  <div>
-                    <div className="booking-title">
-                      {icon(resName)} {resName}
-                    </div>
-                    <div className="booking-time">
-                      {fmt(new Date(b.start), {
-                        weekday: "short",
-                        day: "numeric",
-                        month: "short",
-                        hour: "numeric",
-                      })}
-                    </div>
-                  </div>
-                  {b.status === "checked_in" && (
-                    <span className="badge green">✓ Checked in</span>
-                  )}
-                </div>
-
-                {b.status !== "checked_in" && (
-                  <div className="booking-actions">
-                    <button
-                      className="primary small"
-                      onClick={() => {
-                        const code =
-                          QR ||
-                          window.prompt(
-                            "Enter the code under the QR at the venue"
-                          );
-                        if (code)
-                          act(
-                            () =>
-                              api(
-                                `/bookings/${b.id}/checkin?qr_code=${encodeURIComponent(
-                                  code
-                                )}`,
-                                "POST"
-                              ),
-                            "Checked in!"
-                          );
-                      }}
-                    >
-                      Check in
-                    </button>
-                    <button
-                      className="secondary small"
-                      onClick={() =>
-                        act(
-                          () => api(`/bookings/${b.id}`, "DELETE"),
-                          "Cancelled"
-                        )
-                      }
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-
-        {toast && (
-          <div className={`toast ${toast.bad ? "bad" : ""}`}>{toast.text}</div>
-        )}
-      </div>
+function Login({ api, say, onToken }) {
+  const [busy, setBusy] = useState(false);
+  async function submit(e) {
+    e.preventDefault();
+    const f = new FormData(e.target), path = e.nativeEvent.submitter?.value || "/login";
+    setBusy(true);
+    try { onToken((await api(path, "POST", { email: f.get("email"), password: f.get("password") })).token); }
+    catch (err) { say(err.message, true); }
+    setBusy(false);
+  }
+  return (
+    <div className="grid min-h-screen lg:grid-cols-2">
+      <section className="flex flex-col justify-center bg-gradient-to-br from-lime to-leaf p-8 text-ink lg:p-16">
+        <b className="text-xl font-extrabold">SlotSure</b>
+        <motion.h1 initial={{ opacity: 0, y: 30 }} animate={{ opacity: 1, y: 0 }} className="mt-6 text-4xl font-extrabold leading-tight lg:text-6xl">Your campus,<br />booked without the group chat.</motion.h1>
+        <p className="mt-4 max-w-md text-lg">Courts, labs and halls with live availability, instant passes and fair no-show rules.</p>
+      </section>
+      <section className="grid place-items-center p-6">
+        <form onSubmit={submit} className="panel w-full max-w-sm space-y-3">
+          <h2 className="text-2xl font-extrabold">Welcome</h2>
+          <input name="email" type="email" placeholder="you@college.edu" aria-label="Email" required />
+          <input name="password" type="password" minLength="8" placeholder="Password (8+ characters)" aria-label="Password" required />
+          <button className="btn w-full" value="/login" disabled={busy}>{busy ? "Please wait" : "Log in"}</button>
+          <button className="ghost w-full" value="/register" disabled={busy}>Create account</button>
+        </form>
+      </section>
     </div>
   );
 }

@@ -28,7 +28,7 @@ MAX_ACTIVE = 3
 
 app = FastAPI(title="SlotSure")
 app.add_middleware(CORSMiddleware, allow_methods=["*"], allow_headers=["*"],
-                   allow_origins=[os.getenv("FRONTEND_URL", "http://localhost:5173")])
+                   allow_origins=os.getenv("FRONTEND_URL", "http://localhost:5173").split(","))
 
 
 def db():
@@ -129,6 +129,16 @@ def release_no_shows(conn):
 @app.get("/resources")
 def resources(conn=Conn):
     return conn.execute("SELECT id, name FROM resources ORDER BY id").fetchall()
+
+
+@app.get("/resources/{rid}/bookings")
+def taken_slots(rid: int, conn=Conn):
+    release_no_shows(conn)
+    return conn.execute("""SELECT lower(during) AS start, status FROM bookings
+        WHERE resource_id=%s AND status IN ('booked','checked_in')
+        AND upper(during) > now() ORDER BY 1""", [rid]).fetchall()
+
+
 class AIBookingRequest(BaseModel):
     message: str
 
@@ -284,13 +294,19 @@ def book(b: NewBooking, user=Depends(current_user), conn=Conn):
     if active >= MAX_ACTIVE:
         raise HTTPException(429, f"Limit is {MAX_ACTIVE} active bookings")
 
+    price = price_of(conn, b.resource_id)
+    if balance_of(conn, user["id"]) < price:  # safe: the per-user lock is still held
+        raise HTTPException(402, f"Not enough credits. This slot costs {price}")
+
     try:
-        return conn.execute(
+        row = conn.execute(
             """INSERT INTO bookings(user_id, resource_id, during)
                VALUES (%s, %s, tstzrange(%s, %s))
                RETURNING id""",
             [user["id"], b.resource_id, b.start, end]
         ).fetchone()
+        conn.execute("INSERT INTO booking_charges VALUES (%s,%s)", [row["id"], price])
+        return row
 
     except (psycopg.errors.ExclusionViolation, psycopg.errors.DeadlockDetected):
         raise HTTPException(409, "Someone just booked this slot")
@@ -327,6 +343,21 @@ def my_bookings(user=Depends(current_user), conn=Conn):
     release_no_shows(conn)
     return conn.execute("""SELECT id, resource_id, lower(during) AS start, status
         FROM bookings WHERE user_id=%s ORDER BY start DESC""", [user["id"]]).fetchall()
+def risk_for(conn, booking_id, student_id, start):
+    h = conn.execute("""SELECT
+          COUNT(*) FILTER (WHERE status='no_show') AS no_shows,
+          COUNT(*) FILTER (WHERE status='checked_in') AS checkins,
+          COUNT(*) FILTER (WHERE created_at >= now() - interval '30 days') AS recent
+        FROM bookings WHERE user_id=%s AND id != %s""", [student_id, booking_id]).fetchone()
+    ist = ZoneInfo("Asia/Kolkata")  # the model expects local hours, not UTC
+    local = start.astimezone(ist)
+    return predict_no_show(
+        previous_no_shows=h["no_shows"], previous_checkins=h["checkins"],
+        bookings_last_30_days=h["recent"], booking_hour=local.hour,
+        days_ahead=max(0, (local.date() - datetime.now(ist).date()).days),
+        is_weekend=1 if local.weekday() >= 5 else 0)
+
+
 @app.get("/ml/no-show-risk/{booking_id}")
 def get_no_show_risk(
     booking_id: int,
@@ -352,37 +383,7 @@ def get_no_show_risk(
     if not user["is_admin"] and booking["user_id"] != user["id"]:
         raise HTTPException(403, "Access denied")
 
-    student_id = booking["user_id"]
-
-    # Get student's previous booking history
-    history = conn.execute(
-        """
-        SELECT
-            COUNT(*) FILTER (WHERE status = 'no_show') AS no_shows,
-            COUNT(*) FILTER (WHERE status = 'checked_in') AS checkins,
-            COUNT(*) FILTER (
-                WHERE created_at >= now() - interval '30 days'
-            ) AS recent_bookings
-        FROM bookings
-        WHERE user_id = %s AND id != %s
-        """,
-        [student_id, booking_id]
-    ).fetchone()
-
-    start = booking["during"].lower
-    now = datetime.now(timezone.utc)
-
-    days_ahead = max(0, (start.date() - now.date()).days)
-    is_weekend = 1 if start.weekday() >= 5 else 0
-
-    result = predict_no_show(
-        previous_no_shows=history["no_shows"],
-        previous_checkins=history["checkins"],
-        bookings_last_30_days=history["recent_bookings"],
-        booking_hour=start.hour,
-        days_ahead=days_ahead,
-        is_weekend=is_weekend
-    )
+    result = risk_for(conn, booking_id, booking["user_id"], booking["during"].lower)
 
     return {
         "booking_id": booking_id,
@@ -390,3 +391,99 @@ def get_no_show_risk(
         "probability": result["probability"],
         "notice": "Experimental prediction based on synthetic training data."
     }
+
+
+# ---------- SLOT ALERTS (tell me when a taken slot frees up) ----------
+@app.on_event("startup")
+def create_alerts_table():
+    with psycopg.connect(DB) as conn:  # additive only: existing tables are untouched
+        conn.execute("""CREATE TABLE IF NOT EXISTS slot_alerts(
+            id SERIAL PRIMARY KEY, user_id INT NOT NULL REFERENCES users,
+            resource_id INT NOT NULL REFERENCES resources, start TIMESTAMPTZ NOT NULL,
+            UNIQUE (user_id, resource_id, start))""")
+
+
+@app.post("/alerts", status_code=201)
+def add_alert(b: NewBooking, user=Depends(current_user), conn=Conn):
+    if b.start.tzinfo is None or b.start <= datetime.now(timezone.utc):
+        raise HTTPException(400, "Choose a future slot")
+    try:
+        conn.execute("""INSERT INTO slot_alerts(user_id, resource_id, start)
+            VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""", [user["id"], b.resource_id, b.start])
+    except psycopg.errors.ForeignKeyViolation:
+        raise HTTPException(404, "No such resource")
+    return {"ok": True}
+
+
+@app.get("/alerts")
+def my_alerts(user=Depends(current_user), conn=Conn):
+    release_no_shows(conn)
+    return conn.execute("""SELECT a.id, a.resource_id, a.start, NOT EXISTS(
+          SELECT 1 FROM bookings b WHERE b.resource_id=a.resource_id
+          AND b.status IN ('booked','checked_in') AND b.during @> a.start) AS free
+        FROM slot_alerts a WHERE a.user_id=%s AND a.start > now() ORDER BY a.start""",
+        [user["id"]]).fetchall()
+
+
+@app.delete("/alerts/{aid}")
+def remove_alert(aid: int, user=Depends(current_user), conn=Conn):
+    conn.execute("DELETE FROM slot_alerts WHERE id=%s AND user_id=%s", [aid, user["id"]])
+    return {"ok": True}
+
+
+# ---------- ADMIN ----------
+def admin_user(user=Depends(current_user)):
+    if not user["is_admin"]:
+        raise HTTPException(403, "Admins only")
+    return user
+
+
+@app.get("/admin/stats")
+def admin_stats(user=Depends(admin_user), conn=Conn):
+    release_no_shows(conn)
+    q = lambda sql: conn.execute(sql).fetchall()
+    return {
+        "status": q("SELECT status, count(*) AS n FROM bookings GROUP BY status"),
+        "active": q("""SELECT count(*) AS n FROM bookings
+            WHERE status IN ('booked','checked_in') AND upper(during) > now()""")[0]["n"],
+        "students": q("SELECT count(*) AS n FROM users WHERE NOT is_admin")[0]["n"],
+        "resources": q("""SELECT r.id, r.name, r.qr_code,
+            count(b.id) FILTER (WHERE b.status IN ('booked','checked_in')) AS used,
+            count(b.id) AS total
+            FROM resources r LEFT JOIN bookings b ON b.resource_id=r.id
+            AND lower(b.during) > now() - interval '7 days' GROUP BY r.id ORDER BY r.id"""),
+        "hours": q("""SELECT extract(hour FROM lower(during) AT TIME ZONE 'Asia/Kolkata')::int AS hour,
+            count(*) AS n FROM bookings WHERE status != 'cancelled' GROUP BY 1 ORDER BY 1"""),
+    }
+
+
+@app.get("/admin/bookings")
+def admin_bookings(user=Depends(admin_user), conn=Conn):
+    release_no_shows(conn)
+    rows = conn.execute("""SELECT b.id, b.user_id, u.email, r.name AS resource,
+        lower(b.during) AS start, b.status FROM bookings b
+        JOIN users u ON u.id=b.user_id JOIN resources r ON r.id=b.resource_id
+        ORDER BY (b.status='booked') DESC, lower(b.during) DESC LIMIT 50""").fetchall()
+    for row in rows:
+        row["risk"] = (risk_for(conn, row["id"], row["user_id"], row["start"])
+                       if row["status"] == "booked" else None)
+    return rows
+
+
+class NewResource(BaseModel):
+    name: str
+
+
+@app.post("/admin/resources", status_code=201)
+def add_resource(r: NewResource, user=Depends(admin_user), conn=Conn):
+    name = r.name.strip()
+    if not 2 <= len(name) <= 50:
+        raise HTTPException(400, "Name must be 2 to 50 characters")
+    row = conn.execute("""INSERT INTO resources(name) VALUES (%s)
+        ON CONFLICT DO NOTHING RETURNING id""", [name]).fetchone()
+    if not row:
+        raise HTTPException(409, "That resource already exists")
+    return row
+
+
+from features import balance_of, price_of  # noqa: E402  (also registers the extra routes)
