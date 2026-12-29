@@ -8,7 +8,7 @@ Instead of depending on WhatsApp groups, spreadsheets, or manual coordination, S
 
 **Live Demo:** https://slotsure-theta.vercel.app/  
 **GitHub Repository:** https://github.com/Nitarsha/slotsure
-**Demo Video:** [Add your 2–5 minute demo video URL]
+**Demo Video:** https://drive.google.com/file/d/1Uc6VN1YWuRccWF3YsWJIBHlrby5XNSIc/view?usp=drivesdk
 
 ---
 
