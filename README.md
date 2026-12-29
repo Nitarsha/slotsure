@@ -7,7 +7,7 @@ SlotSure is a smart campus resource booking platform that simplifies how student
 Instead of depending on WhatsApp groups, spreadsheets, or manual coordination, SlotSure provides a centralized platform with real-time availability, conflict-free booking, QR-based check-in, automated booking management, and intelligent features.
 
 **Live Demo:** https://slotsure-theta.vercel.app/  
-**GitHub Repository:**   
+**GitHub Repository:** https://github.com/Nitarsha/slotsure
 **Demo Video:** [Add your 2–5 minute demo video URL]
 
 ---
