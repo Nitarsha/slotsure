@@ -81,9 +81,10 @@ export function Venue({ venue: v, back, api, act, say, wallet, alerts, go }) {
   const preset = v.preset ? new Date(v.preset) : null;
   const offset = preset ? Math.max(0, Math.round((new Date(preset).setHours(0, 0, 0, 0) - new Date().setHours(0, 0, 0, 0)) / 86400000)) : 0;
   const [day, setDay] = useState(offset), [pick, setPick] = useState(preset), [taken, setTaken] = useState(null);
+  const [shut, setShut] = useState(new Set());
   const [reviews, setReviews] = useState([]), [pay, setPay] = useState(false), [busy, setBusy] = useState(false), [stars, setStars] = useState(5);
   const load = useCallback(() => Promise.all([api(`/resources/${v.id}/bookings`), api(`/resources/${v.id}/reviews`)])
-    .then(([t, r]) => { setTaken(new Set(t.map((x) => +new Date(x.start)))); setReviews(r); }).catch((e) => say(e.message, true)), [api, v.id]);
+    .then(([t, r]) => { setTaken(new Set(t.map((x) => +new Date(x.start)))); setShut(new Set(t.filter((x) => x.status === "blocked").map((x) => +new Date(x.start)))); setReviews(r); }).catch((e) => say(e.message, true)), [api, v.id]);
   useEffect(() => { load(); const t = setInterval(load, 10000); return () => clearInterval(t); }, [load]);
 
   async function confirm() {
@@ -110,10 +111,10 @@ export function Venue({ venue: v, back, api, act, say, wallet, alerts, go }) {
               const isTaken = taken.has(+s), past = +s + 3600000 <= Date.now(), on = pick && +pick === +s;
               const waiting = alerts.some((a) => a.resource_id === v.id && +new Date(a.start) === +s);
               return (
-                <motion.button whileTap={{ scale: 0.92 }} key={i} disabled={past} onClick={() => isTaken ? act(() => api("/alerts", "POST", { resource_id: v.id, start: toISO(s) }), "We will notify you here if it frees up") : setPick(s)}
+                <motion.button whileTap={{ scale: 0.92 }} key={i} disabled={past || shut.has(+s)} onClick={() => isTaken ? act(() => api("/alerts", "POST", { resource_id: v.id, start: toISO(s) }), "We will notify you here if it frees up") : setPick(s)}
                   className={`rounded-2xl border py-3 transition ${on ? "border-lime bg-lime text-ink shadow-lg" : isTaken ? "border-dashed border-line text-muted" : "border-leaf/50 hover:bg-leaf/15"}`}>
                   <b className={isTaken ? "line-through" : ""}>{s.toLocaleTimeString("en-IN", { hour: "numeric" })}</b>
-                  <small className="block text-[11px]">{past ? "Closed" : isTaken ? (waiting ? "Alert set" : "Notify me") : "Available"}</small>
+                  <small className="block text-[11px]">{past || shut.has(+s) ? "Closed" : isTaken ? (waiting ? "Alert set" : "Notify me") : "Available"}</small>
                 </motion.button>); })}</div>)}
         </section>
         <aside className="panel h-fit space-y-3 lg:sticky lg:top-24">
@@ -122,7 +123,7 @@ export function Venue({ venue: v, back, api, act, say, wallet, alerts, go }) {
           <div className="flex justify-between"><span>1 hour</span><b>{v.price} credits</b></div>
           <div className="flex justify-between border-t border-line pt-3"><span>Balance</span><b>{wallet.balance}</b></div>
           <button className="btn w-full" disabled={!pick} onClick={() => setPay(true)}>Proceed to pay</button>
-          <p className="text-xs text-muted">Cancel before check-in for a full refund. A no-show forfeits the credits.</p>
+          <p className="text-xs text-muted">Full refund up to 1 hour before; half after that. A no-show forfeits the credits.</p>
         </aside>
       </div>
       <section className="panel space-y-3">
@@ -150,7 +151,7 @@ export function Venue({ venue: v, back, api, act, say, wallet, alerts, go }) {
   );
 }
 
-export function Bookings({ mine, venues, api, act, say }) {
+export function Bookings({ mine, venues, api, act, say, open }) {
   const [view, setView] = useState("upcoming"), [sheet, setSheet] = useState(null);
   const name = (id) => venues.find((v) => v.id === id)?.name || "Venue";
   const list = mine.filter((b) => view === "upcoming" ? isUpcoming(b) : view === "cancelled" ? b.status === "cancelled" : !isUpcoming(b) && b.status !== "cancelled");
@@ -163,25 +164,27 @@ export function Bookings({ mine, venues, api, act, say }) {
     <div className="space-y-5">
       <h1 className="text-3xl font-extrabold">My bookings</h1>
       <div className="flex gap-2">{["upcoming", "past", "cancelled"].map((t) => <button key={t} onClick={() => setView(t)} className={`capitalize ${t === view ? "btn !py-2.5" : "ghost"}`}>{t}</button>)}</div>
-      <div className="grid gap-4 md:grid-cols-2">{list.map((b) => { const open = Date.now() >= +new Date(b.start) - 300000; return (
+      <div className="grid gap-4 md:grid-cols-2">{list.map((b) => { const canIn = Date.now() >= +new Date(b.start) - 300000; return (
         <motion.div layout key={b.id} className="panel relative overflow-hidden">
           <i className="absolute inset-y-0 left-0 w-2 bg-gradient-to-b from-lime to-leaf" />
           <div className="flex justify-between gap-2"><div><b className="text-lg">{name(b.resource_id)}</b><p className="text-muted">{fmt(b.start)}</p><small className="text-muted">Pass SS-{String(b.id).padStart(5, "0")}</small></div>
             <span className="h-fit rounded-full bg-lime px-3 py-1 text-xs font-bold capitalize text-ink">{b.status.replace("_", " ")}</span></div>
           {isUpcoming(b) && <div className="mt-4 flex flex-wrap gap-2 border-t border-dashed border-line pt-4">
-            {b.status === "booked" && <button className="btn !py-2.5" disabled={!open} onClick={() => setSheet({ ...b, type: "in" })}>{open ? "Check in" : "Check-in opens 5 min early"}</button>}
+            {b.status === "booked" && <button className="btn !py-2.5" disabled={!canIn} onClick={() => setSheet({ ...b, type: "in" })}>{canIn ? "Check in" : "Check-in opens 5 min early"}</button>}
             <button className="ghost" onClick={() => addToCalendar(name(b.resource_id), b.start)}><CalendarPlus className="size-4" />Calendar</button>
             <button className="ghost" onClick={() => share(b)}><Share2 className="size-4" />Invite</button>
             {b.status === "booked" && <button className="ghost text-red-500" onClick={() => setSheet({ ...b, type: "cancel" })}>Cancel</button>}
           </div>}
+          {!isUpcoming(b) && <button className="ghost mt-4" onClick={() => { const v = venues.find((x) => x.id === b.resource_id); if (v) open(v); }}>Book again</button>}
         </motion.div>); })}</div>
       {!list.length && <p className="panel text-center text-muted">Nothing here yet.</p>}
       <AnimatePresence>{sheet && (
         <Modal close={() => setSheet(null)}>
           <form className="space-y-4" onSubmit={async (e) => { e.preventDefault(); const ok = await act(() => sheet.type === "in"
             ? api(`/bookings/${sheet.id}/checkin?qr_code=${encodeURIComponent(e.target.code.value.trim())}`, "POST") : api(`/bookings/${sheet.id}`, "DELETE"),
-            sheet.type === "in" ? "Checked in" : "Cancelled and refunded"); if (ok) setSheet(null); }}>
+            sheet.type === "in" ? "Checked in" : "Booking cancelled"); if (ok) setSheet(null); }}>
             <h2 className="text-2xl font-extrabold">{sheet.type === "in" ? "Check in" : "Cancel booking?"}</h2>
+            {sheet.type === "cancel" && +new Date(sheet.start) - Date.now() < 3600000 && <p className="font-semibold text-red-500">Less than 1 hour left: only half is refunded.</p>}
             <p>{name(sheet.resource_id)}, {fmt(sheet.start)}</p>
             {sheet.type === "in" && <input name="code" required defaultValue={QR || ""} placeholder="Code from the venue QR" />}
             <button className="btn w-full">Confirm</button><button type="button" className="ghost w-full" onClick={() => setSheet(null)}>Back</button>
@@ -207,7 +210,16 @@ export function Credits({ wallet, api, act }) {
   );
 }
 
-export function Profile({ user, mine, venues, theme, setTheme, logout }) {
+export function Profile({ user, mine, venues, theme, setTheme, logout, api, say }) {
+  const [issues, setIssues] = useState([]);
+  const loadIssues = useCallback(() => api("/issues").then(setIssues).catch((e) => say(e.message, true)), [api]);
+  useEffect(() => { loadIssues(); }, [loadIssues]);
+  async function report(e) {
+    e.preventDefault();
+    const f = e.target;
+    try { await api("/issues", "POST", { resource_id: Number(f.venue.value), message: f.message.value }); f.reset(); say("Issue reported"); loadIssues(); }
+    catch (err) { say(err.message, true); }
+  }
   const went = mine.filter((b) => b.status === "checked_in").length, missed = mine.filter((b) => b.status === "no_show").length;
   const counts = venues.map((v) => [v.name, mine.filter((b) => b.resource_id === v.id && b.status !== "cancelled").length]).filter((x) => x[1]).sort((a, b) => b[1] - a[1]);
   return (
@@ -216,6 +228,13 @@ export function Profile({ user, mine, venues, theme, setTheme, logout }) {
       <div className="grid grid-cols-3 gap-3">{[["Bookings", mine.length], ["Attended", went], ["Show-up score", went + missed ? `${Math.round((100 * went) / (went + missed))}%` : "New"]].map(([l, n]) => <div key={l} className="panel text-center"><b className="block text-2xl">{n}</b><small className="text-muted">{l}</small></div>)}</div>
       <div className="panel space-y-3"><b>Your favourite spots</b>{counts.slice(0, 3).map(([n, c]) => <div key={n}><div className="flex justify-between text-sm"><span>{n}</span><span>{c}</span></div><div className="h-2 rounded-full bg-line"><div className="h-2 rounded-full bg-leaf" style={{ width: `${(100 * c) / counts[0][1]}%` }} /></div></div>)}{!counts.length && <p className="text-muted">Book a venue to see insights.</p>}</div>
       <div className="panel space-y-3"><b>Appearance</b><div className="grid grid-cols-3 gap-2">{[["light", Sun], ["dark", Moon], ["system", Monitor]].map(([t, Icon]) => <button key={t} onClick={() => setTheme(t)} className={`capitalize ${t === theme ? "btn" : "ghost"}`}><Icon className="size-4" />{t}</button>)}</div></div>
+      <form className="panel space-y-3" onSubmit={report}>
+        <b>Report a venue issue</b>
+        <select name="venue" aria-label="Venue">{venues.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}</select>
+        <input name="message" minLength="5" maxLength="300" required placeholder="What is wrong?" />
+        <button className="btn">Submit</button>
+        {issues.filter((i) => i.email === user.email).map((i) => <p key={i.id} className="border-t border-line pt-2 text-sm">{i.venue}: {i.message} <b className="capitalize text-leaf">{i.status.replace("_", " ")}</b></p>)}
+      </form>
       <button className="ghost w-full" onClick={logout}>Log out</button>
     </div>
   );

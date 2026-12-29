@@ -44,7 +44,9 @@ def balance_of(conn, uid):
     return conn.execute("""SELECT %s
       + COALESCE((SELECT sum(amount) FROM topups WHERE user_id=%s),0)
       - COALESCE((SELECT sum(c.amount) FROM booking_charges c JOIN bookings b ON b.id=c.booking_id
-          WHERE b.user_id=%s AND b.status<>'cancelled'),0) AS n""", [START_CREDITS, uid, uid]).fetchone()["n"]
+          WHERE b.user_id=%s AND b.status<>'cancelled'),0)
+      - COALESCE((SELECT sum(f.amount) FROM late_fees f JOIN bookings b ON b.id=f.booking_id
+          WHERE b.user_id=%s),0) AS n""", [START_CREDITS, uid, uid, uid]).fetchone()["n"]
 
 
 def price_of(conn, rid):
@@ -70,7 +72,10 @@ def wallet(user=Depends(current_user), conn=Conn):
       UNION ALL SELECT r.name, -c.amount, b.created_at,
         CASE b.status WHEN 'cancelled' THEN 'refunded' WHEN 'no_show' THEN 'forfeited' ELSE 'paid' END
       FROM booking_charges c JOIN bookings b ON b.id=c.booking_id JOIN resources r ON r.id=b.resource_id
-      WHERE b.user_id=%s ORDER BY at DESC""", [user["id"], user["id"]]).fetchall()
+      WHERE b.user_id=%s
+      UNION ALL SELECT 'Late cancellation fee', -f.amount, b.created_at, 'charged'
+      FROM late_fees f JOIN bookings b ON b.id=f.booking_id WHERE b.user_id=%s
+      ORDER BY at DESC""", [user["id"], user["id"], user["id"]]).fetchall()
     return {"balance": balance_of(conn, user["id"]), "history": history}
 
 
@@ -123,4 +128,104 @@ def post_notice(n: Notice, user=Depends(current_user), conn=Conn):
     if not user["is_admin"]:
         raise HTTPException(403, "Admins only")
     conn.execute("INSERT INTO notices(message) VALUES (%s)", [n.message.strip()])
+    return {"ok": True}
+
+
+# ---------- edge cases ----------
+import time
+from datetime import datetime, timedelta, timezone
+
+FAILS: dict = {}   # in memory: resets on restart, enough for one server
+AI_CALLS: dict = {}
+
+
+def too_many(store, key, limit, seconds):
+    now = time.time()
+    store[key] = [t for t in store.get(key, []) if now - t < seconds]
+    return len(store[key]) >= limit
+
+
+@app.on_event("startup")
+def setup_edge_tables():
+    with psycopg.connect(DB) as c:
+        c.execute("""
+        CREATE TABLE IF NOT EXISTS late_fees(booking_id INT PRIMARY KEY REFERENCES bookings, amount INT NOT NULL);
+        CREATE TABLE IF NOT EXISTS blocks(id SERIAL PRIMARY KEY, resource_id INT NOT NULL REFERENCES resources,
+          start TIMESTAMPTZ NOT NULL, reason TEXT NOT NULL, UNIQUE(resource_id, start));
+        CREATE TABLE IF NOT EXISTS issues(id SERIAL PRIMARY KEY, user_id INT NOT NULL REFERENCES users,
+          resource_id INT NOT NULL REFERENCES resources, message TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','in_progress','resolved')),
+          created_at TIMESTAMPTZ NOT NULL DEFAULT now());""")
+
+
+def admin(user=Depends(current_user)):
+    if not user["is_admin"]:
+        raise HTTPException(403, "Admins only")
+    return user
+
+
+def lock_slot(conn, rid):
+    # booking and blocking the same venue must take turns
+    conn.execute("SELECT pg_advisory_xact_lock(1, %s)", [rid])
+
+
+def check_slot(conn, uid, rid, start):
+    lock_slot(conn, rid)
+    if conn.execute("SELECT 1 FROM blocks WHERE resource_id=%s AND start=%s", [rid, start]).fetchone():
+        raise HTTPException(409, "This slot is closed by the admin")
+    if conn.execute("""SELECT 1 FROM bookings WHERE user_id=%s AND status IN ('booked','checked_in')
+          AND during @> %s::timestamptz""", [uid, start]).fetchone():
+        raise HTTPException(409, "You already have a booking at this time")
+
+
+class Block(BaseModel):
+    resource_id: int
+    start: datetime
+    reason: str = Field(min_length=3, max_length=100)
+
+
+@app.post("/admin/blocks", status_code=201)
+def block_slot(b: Block, user=Depends(admin), conn=Conn):
+    if b.start.tzinfo is None or b.start.minute or b.start <= datetime.now(timezone.utc):
+        raise HTTPException(400, "Choose a future time on the hour")
+    if not conn.execute("SELECT 1 FROM resources WHERE id=%s", [b.resource_id]).fetchone():
+        raise HTTPException(404, "No such venue")
+    lock_slot(conn, b.resource_id)
+    # existing bookings are cancelled, which refunds them in full
+    hit = conn.execute("""UPDATE bookings SET status='cancelled' WHERE resource_id=%s AND status='booked'
+        AND during @> %s::timestamptz RETURNING id""", [b.resource_id, b.start]).fetchall()
+    conn.execute("INSERT INTO blocks(resource_id,start,reason) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
+                 [b.resource_id, b.start, b.reason])
+    return {"cancelled": len(hit)}
+
+
+class Issue(BaseModel):
+    resource_id: int
+    message: str = Field(min_length=5, max_length=300)
+
+
+@app.post("/issues", status_code=201)
+def report(i: Issue, user=Depends(current_user), conn=Conn):
+    n = conn.execute("SELECT count(*) AS n FROM issues WHERE user_id=%s AND status<>'resolved'", [user["id"]]).fetchone()["n"]
+    if n >= 5:
+        raise HTTPException(429, "You already have 5 open issues")
+    if not conn.execute("SELECT 1 FROM resources WHERE id=%s", [i.resource_id]).fetchone():
+        raise HTTPException(404, "No such venue")
+    conn.execute("INSERT INTO issues(user_id,resource_id,message) VALUES (%s,%s,%s)",
+                 [user["id"], i.resource_id, i.message.strip()])
+    return {"ok": True}
+
+
+@app.get("/issues")
+def issues(user=Depends(current_user), conn=Conn):
+    return conn.execute("""SELECT i.id, r.name AS venue, i.message, i.status, u.email FROM issues i
+        JOIN resources r ON r.id=i.resource_id JOIN users u ON u.id=i.user_id
+        WHERE %s OR i.user_id=%s ORDER BY i.id DESC LIMIT 50""", [user["is_admin"], user["id"]]).fetchall()
+
+
+@app.post("/admin/issues/{iid}/{status}")
+def set_issue(iid: int, status: str, user=Depends(admin), conn=Conn):
+    if status not in ("in_progress", "resolved"):
+        raise HTTPException(400, "Unknown status")
+    conn.execute("UPDATE issues SET status=%s WHERE id=%s", [status, iid])
     return {"ok": True}

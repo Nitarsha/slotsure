@@ -106,11 +106,15 @@ def register(c: Credentials, conn=Conn):
 
 @app.post("/login")
 def login(c: Credentials, conn=Conn):
+    key = c.email.strip().lower()
+    if too_many(FAILS, key, 5, 300):
+        raise HTTPException(429, "Too many attempts. Try again in 5 minutes")
     user = conn.execute(
         "SELECT id, password_hash FROM users WHERE email=%s", [c.email.strip().lower()]
     ).fetchone()
     salt = user["password_hash"].split("$")[0] if user else ""
     if not user or not hmac.compare_digest(user["password_hash"], hash_password(c.password, salt)):
+        FAILS[key].append(time.time())
         raise HTTPException(401, "Wrong email or password")
     return {"token": make_token(user["id"])}
 
@@ -135,8 +139,9 @@ def resources(conn=Conn):
 def taken_slots(rid: int, conn=Conn):
     release_no_shows(conn)
     return conn.execute("""SELECT lower(during) AS start, status FROM bookings
-        WHERE resource_id=%s AND status IN ('booked','checked_in')
-        AND upper(during) > now() ORDER BY 1""", [rid]).fetchall()
+        WHERE resource_id=%s AND status IN ('booked','checked_in') AND upper(during) > now()
+        UNION ALL SELECT start, 'blocked' FROM blocks
+        WHERE resource_id=%s AND start > now() ORDER BY 1""", [rid, rid]).fetchall()
 
 
 class AIBookingRequest(BaseModel):
@@ -148,6 +153,9 @@ def parse_booking(
     user=Depends(current_user),
     conn=Conn
 ):
+    if too_many(AI_CALLS, user["id"], 10, 60):
+        raise HTTPException(429, "Too many AI requests. Wait a minute")
+    AI_CALLS[user["id"]].append(time.time())
     if not groq_client:
         raise HTTPException(503, "Groq API key is not configured")
 
@@ -294,6 +302,7 @@ def book(b: NewBooking, user=Depends(current_user), conn=Conn):
     if active >= MAX_ACTIVE:
         raise HTTPException(429, f"Limit is {MAX_ACTIVE} active bookings")
 
+    check_slot(conn, user["id"], b.resource_id, b.start)
     price = price_of(conn, b.resource_id)
     if balance_of(conn, user["id"]) < price:  # safe: the per-user lock is still held
         raise HTTPException(402, f"Not enough credits. This slot costs {price}")
@@ -335,6 +344,13 @@ def cancel(bid: int, user=Depends(current_user), conn=Conn):
         [bid, user["id"], user["is_admin"]]).fetchone()
     if not row:
         raise HTTPException(404, "No cancellable booking found")
+    late = conn.execute("""SELECT b.user_id, lower(b.during) - now() AS left_, c.amount
+        FROM bookings b LEFT JOIN booking_charges c ON c.booking_id=b.id WHERE b.id=%s""", [bid]).fetchone()
+    if not user["is_admin"]:
+        if late["left_"] <= timedelta(0):
+            raise HTTPException(409, "The slot has started and can no longer be cancelled")
+        if late["left_"] < timedelta(hours=1) and late["amount"]:
+            conn.execute("INSERT INTO late_fees VALUES (%s,%s)", [bid, late["amount"] // 2])
     return row
 
 
@@ -420,7 +436,8 @@ def my_alerts(user=Depends(current_user), conn=Conn):
     release_no_shows(conn)
     return conn.execute("""SELECT a.id, a.resource_id, a.start, NOT EXISTS(
           SELECT 1 FROM bookings b WHERE b.resource_id=a.resource_id
-          AND b.status IN ('booked','checked_in') AND b.during @> a.start) AS free
+          AND b.status IN ('booked','checked_in') AND b.during @> a.start)
+          AND NOT EXISTS(SELECT 1 FROM blocks k WHERE k.resource_id=a.resource_id AND k.start=a.start) AS free
         FROM slot_alerts a WHERE a.user_id=%s AND a.start > now() ORDER BY a.start""",
         [user["id"]]).fetchall()
 
@@ -486,4 +503,4 @@ def add_resource(r: NewResource, user=Depends(admin_user), conn=Conn):
     return row
 
 
-from features import balance_of, price_of  # noqa: E402  (also registers the extra routes)
+from features import balance_of, price_of, check_slot, too_many, FAILS, AI_CALLS  # noqa: E402  (also registers the extra routes)
